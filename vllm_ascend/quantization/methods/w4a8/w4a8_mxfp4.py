@@ -420,6 +420,22 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2)
             layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(-3, -2)
             layer.w2_weight_scale.data = layer.w2_weight_scale.data.transpose(-3, -2)
+            runtime_weights = getattr(layer, "_mxfp4_refit_runtime_weights", None)
+            if runtime_weights is not None:
+                for name, runtime_weight in runtime_weights.items():
+                    param = getattr(layer, name)
+                    if (
+                        param.shape != runtime_weight.shape
+                        or param.stride() != runtime_weight.stride()
+                        or param.dtype != runtime_weight.dtype
+                        or torch_npu.get_npu_format(param) != torch_npu.get_npu_format(runtime_weight)
+                    ):
+                        raise ValueError(f"Ascend W4A8 refit changed the captured layout of {name}")
+                    # Both tensors have the same NZ layout. Copy its physical
+                    # storage, including padding, without casting packed FP4.
+                    torch_npu.copy_memory_(runtime_weight, param.data, non_blocking=True)
+                    param.data = runtime_weight
+                del layer._mxfp4_refit_runtime_weights
         layer._mxfp4_transformed = True
 
     def restore_weights_for_rl_loading(self, layer):
@@ -432,6 +448,12 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             return
         if self.use_expert_weight_list:
             raise RuntimeError("RL weight reload is not supported together with W4A8-MXFP EPLB.")
+        if not hasattr(layer, "cann_mega_moe_w13_weight_list"):
+            # The decode graph still refers to these addresses while the
+            # checkpoint loader writes to the temporary ND parameters.
+            layer._mxfp4_refit_runtime_weights = {
+                name: getattr(layer, name).detach() for name in ("w13_weight", "w2_weight")
+            }
         layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
         layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2)
         layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, 2)
