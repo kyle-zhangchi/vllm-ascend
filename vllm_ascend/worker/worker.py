@@ -1243,14 +1243,13 @@ class NPUWorker(WorkerBase):
             rank_suffix = get_worker_rank_suffix(global_rank=self.rank)
             trace_name = f"{profile_prefix}_{rank_suffix}" if profile_prefix else rank_suffix
 
-            if self.profiler is None:
+            if self.profiler is None or (
+                profile_prefix is not None and getattr(self, "_profile_trace_name", None) != trace_name
+            ):
                 self.profiler = TorchNPUProfilerWrapper(self.profiler_config, trace_name)
+                self._profile_trace_name = trace_name
                 logger.debug("Starting torch profiler with trace name: %s", trace_name)
-                self.profiler.start()  # type: ignore[attr-defined]
-            else:
-                # Profiler already initialized. Restart profiling but keep
-                # the original trace name from the first initialization.
-                self.profiler.start()
+            self.profiler.start()
         else:
             if self.profiler is None:
                 logger.warning("Profiler was not started, nothing to stop.")
