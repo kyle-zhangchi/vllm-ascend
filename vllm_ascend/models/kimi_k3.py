@@ -97,6 +97,7 @@ from vllm_ascend.ops.kimi_kda import (
 )
 from vllm_ascend.ops.linear_op import KimiOProjMMReduceScatterOp
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
+from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.utils import get_rotation_path, is_950
 from vllm_ascend.worker.v2.pp_transport import (
@@ -1377,6 +1378,16 @@ class AscendKimiK3ForConditionalGeneration(UpstreamKimiK3ForConditionalGeneratio
         self.device = current_platform.current_device()
         vision_quant_config = self._maybe_ignore_quant_config(self.quant_config)
         training_backend = (vllm_config.additional_config or {}).get("kimi_training_backend")
+        if training_backend is not None and isinstance(vision_quant_config, AscendModelSlimConfig):
+            # ModelSlim can quantize only the routed text experts. In that case
+            # keep the same BF16 vision and patch-embedding path as the actor.
+            description = vision_quant_config.quant_description
+            vision_types = [
+                {kind for name, kind in description.items() if name.startswith(prefix) and name.endswith(".weight")}
+                for prefix in ("vision_tower.", "mm_projector.")
+            ]
+            if all(kinds == {"FLOAT"} for kinds in vision_types):
+                vision_quant_config = None
         vision_config = copy(self.config.vision_config)
         if training_backend is not None:
             vision_config.pos_emb_interpolation_mode = "bicubic"
