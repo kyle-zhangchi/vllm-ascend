@@ -21,6 +21,7 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.models.kimi_k3.nvidia.kda import (
     KimiK3DeltaAttention,
@@ -242,7 +243,12 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         if self.training_backend not in ("fsdpturbo", "megatron"):
             raise ValueError("kimi_training_backend must be fsdpturbo or megatron")
         self.use_training_causal_conv1d = additional_config.get("kimi_training_causal_conv1d", False)
-        if additional_config.get("kimi_training_backend") is not None and quant_config is None:
+        # Expert-only ModelSlim quantization leaves these KDA linears in BF16.
+        if (
+            additional_config.get("kimi_training_backend") is not None
+            and not uses_mixed_projection
+            and isinstance(self.in_proj_qkvgfab.quant_method, UnquantizedLinearMethod)
+        ):
             output_sizes = [self.projection_size] * 4 + [self.head_dim, self.num_heads]
             if self.in_proj_padding:
                 output_sizes.append(self.in_proj_padding * self.tp_size)
@@ -259,7 +265,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             if self.in_proj_padding:
                 self.in_proj_qkvgfab.weight.data[-self.in_proj_padding :].zero_()
         if additional_config.get("kimi_kda_oproj_fp32_reduce", False):
-            if quant_config is not None:
+            if not isinstance(self.o_proj.quant_method, UnquantizedLinearMethod):
                 raise ValueError("KDA FP32 output reduction requires unquantized weights")
             self.o_proj = _KimiTrainingOutputProjection(
                 self.projection_size,
