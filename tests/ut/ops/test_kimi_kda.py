@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -65,6 +66,48 @@ class _RecordingStreamSwitch:
 
     def __exit__(self, *args) -> None:
         self.trace.append(f"exit:{self.stream.name}")
+
+
+@pytest.mark.parametrize("run_mode", [0, 1])
+def test_fsdpturbo_kda_convolution_updates_batched_history(monkeypatch, run_mode):
+    calls = []
+
+    def causal_conv1d(x, weight, initial_state, activation, cu_seqlens, output_final_state):
+        assert activation == "silu"
+        calls.append(output_final_state)
+        tokens = x if cu_seqlens is None else x.transpose(0, 1)
+        window = torch.cat((initial_state[..., 1:].transpose(1, 2), tokens), dim=1)
+        output = torch.nn.functional.silu((window * weight).sum(dim=1)).unsqueeze(1)
+        if cu_seqlens is not None:
+            output = output.transpose(0, 1)
+        return output, window.transpose(1, 2) if output_final_state else None
+
+    monkeypatch.setitem(sys.modules, "fsdp_turbo.ops.causal_conv1d", SimpleNamespace(causal_conv1d=causal_conv1d))
+    attention = SimpleNamespace(training_backend="fsdpturbo")
+    tokens = torch.arange(18, dtype=torch.float32).reshape(3, 6) / 10
+    weights = torch.arange(18, dtype=torch.float32).reshape(3, 6) / 20
+    cache = torch.arange(48, dtype=torch.float32).reshape(4, 2, 6) / 20
+    expected_cache = cache.clone()
+    history = torch.zeros_like(cache[:3])
+    history[0] = cache[1]
+    window = torch.cat((history, tokens.unsqueeze(1)), dim=1)
+    expected = torch.nn.functional.silu((window * weights).sum(dim=1))
+    expected_cache[[1, 3]] = window[:2, 1:]
+
+    output = AscendKimiK3DeltaAttention._run_training_causal_conv1d(
+        attention,
+        tokens,
+        weights,
+        cache,
+        torch.arange(4, dtype=torch.int32),
+        torch.tensor([1, 3, 0]),
+        torch.tensor([True, False, False]),
+        run_mode=run_mode,
+    )
+
+    assert calls == [run_mode == 0] * 3
+    torch.testing.assert_close(output, expected)
+    torch.testing.assert_close(cache, expected_cache)
 
 
 def test_kda_output_norm_uses_checkpoint_epsilon():

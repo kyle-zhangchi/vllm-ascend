@@ -549,6 +549,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         actor_state = F.pad(active_state, (1, 0))
         single_token_decode = run_mode != 0 and mixed_qkv.shape[0] == num_sequences
         cu_seqlens = None if single_token_decode else query_start_loc.to(mixed_qkv.device, dtype=torch.int32)
+        batch_decode_state = single_token_decode and self.training_backend == "fsdpturbo" and history > 0
         outputs, states = [], []
         width = mixed_qkv.shape[-1] // 3
         for part in range(3):
@@ -559,11 +560,18 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 initial_state=actor_state[:, begin:end].contiguous() if use_initial_state else None,
                 activation="silu",
                 cu_seqlens=cu_seqlens,
-                output_final_state=True,
+                output_final_state=not batch_decode_state,
             )
             outputs.append(output)
-            states.append(state)
-        updated = torch.cat(states, dim=1)[..., -history:].transpose(1, 2).contiguous().to(conv_state.dtype)
+            if not batch_decode_state:
+                states.append(state)
+        if batch_decode_state:
+            # A decode token advances every active causal history by exactly one.
+            # The cache stores convolution inputs, so Q/K/V can share this shift.
+            updated = torch.cat((active_state[..., 1:].transpose(1, 2), mixed_qkv.unsqueeze(1)), dim=1)
+        else:
+            updated = torch.cat(states, dim=1)[..., -history:].transpose(1, 2).contiguous()
+        updated = updated.to(conv_state.dtype)
         # Graph-padding rows alias the first real request and write its same value.
         updated = torch.where(valid[:, None, None], updated, updated[:1].expand_as(updated))
         conv_state.index_copy_(0, safe_indices, updated)
