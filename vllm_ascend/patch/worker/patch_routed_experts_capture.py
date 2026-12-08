@@ -200,11 +200,17 @@ def capture(self, layer_id: int, topk_ids: torch.Tensor, topk_weights: torch.Ten
             and getattr(getattr(_EXTRA_CTX.moe_comm_method, "prepare_finalize", None), "replace_allreduce", False)
             is True
         ):
-            # FlashComm sequence parallelism already padded the model input to
-            # a TP multiple, including when DP metadata contains just one rank.
-            # Re-splitting the unpadded DP count gives smaller receive tensors
-            # on trailing ranks and makes HCCL AllGatherV reject the collective.
-            total_rows = _padded_batch_rows(self.tp_size)
+            if num_tokens_dp.numel() == 1:
+                total_rows = _padded_batch_rows(self.tp_size)
+            else:
+                if token_num_per_dp == 0:
+                    return
+                # SP shards are equal within a DP batch. MC2 adds DP-wide
+                # padding to each shard, so trim it before restoring row order.
+                if _EXTRA_CTX.moe_comm_type in (MoECommType.MC2, MoECommType.FUSED_MC2):
+                    prepare = _EXTRA_CTX.moe_comm_method.prepare_finalize
+                    topk_ids = topk_ids[: prepare.num_tokens]
+                total_rows = topk_ids.shape[0] * self.tp_size
             topk_ids = _gather_tp_sharded_topk_ids(topk_ids, self.tp_size, total_rows)
             start_loc = 0
             end_loc = token_num_per_dp
@@ -317,6 +323,7 @@ def _install_kimi_capture_binding():
 
     def bind_with_kimi_weights(model, capturer):
         from vllm.model_executor.layers.fused_moe.layer import MoERunner
+
         from vllm_ascend.ops.fused_moe.router.kimi_training_router import KimiTrainingRouter
 
         original_bind(model, capturer)

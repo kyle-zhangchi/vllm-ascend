@@ -278,5 +278,53 @@ def test_flashcomm_r3_capture_uses_padded_layout_with_dp_metadata(raw_rows, tp_r
     assert (capturer.device_buffer[raw_rows:] == -1).all()
 
 
+@pytest.mark.parametrize("comm_type", ["ALLTOALL", "MC2", "FUSED_MC2"])
+@pytest.mark.parametrize("raw_rows", [0, 5])
+def test_flashcomm_capture_uses_local_shards_with_uneven_dp_batches(comm_type, raw_rows):
+    from vllm_ascend.ascend_forward_context import MoECommType
+    from vllm_ascend.patch.worker import patch_routed_experts_capture as target
+
+    tp_size, local_rows, topk = 4, 2, 2
+    ids = torch.arange(tp_size * local_rows * topk, dtype=torch.int32).reshape(-1, topk)
+    weights = ids.to(torch.bfloat16)
+    weight_bytes = weights.view(torch.uint8).reshape(-1, topk, 2)
+    packed = torch.cat((ids, weight_bytes[..., 0].int(), weight_bytes[..., 1].int()), dim=-1)
+    capturer = SimpleNamespace(
+        dp_rank=0,
+        tp_size=tp_size,
+        device_buffer=torch.full((20, 1, topk * 3), -1, dtype=torch.int32),
+    )
+    context = SimpleNamespace(dp_metadata=SimpleNamespace(num_tokens_across_dp_cpu=torch.tensor([raw_rows, 20])))
+    extra = SimpleNamespace(
+        moe_comm_type=MoECommType[comm_type],
+        moe_comm_method=SimpleNamespace(
+            prepare_finalize=SimpleNamespace(replace_allreduce=True, num_tokens=local_rows)
+        ),
+        padded_num_tokens=20,
+    )
+    local_ids = ids[4:6]
+    local_weights = weights[4:6]
+    if comm_type != "ALLTOALL":
+        local_ids = torch.nn.functional.pad(local_ids, (0, 0, 0, 3))
+        local_weights = torch.nn.functional.pad(local_weights, (0, 0, 0, 3))
+
+    def all_gather(outputs, source, _group):
+        torch.testing.assert_close(source, packed[4:6])
+        for output, expected in zip(outputs, packed.split(local_rows), strict=True):
+            assert output.shape == source.shape
+            output.copy_(expected)
+
+    with (
+        patch.object(target, "get_forward_context", return_value=context),
+        patch.object(target, "_EXTRA_CTX", extra),
+        patch.object(target, "get_tp_group", return_value=SimpleNamespace(device_group=object())),
+        patch.object(target.dist, "all_gather", side_effect=all_gather) as gather,
+    ):
+        target.capture(capturer, 0, local_ids, local_weights)
+    assert gather.call_count == bool(raw_rows)
+    torch.testing.assert_close(capturer.device_buffer[:raw_rows, 0], packed[:raw_rows])
+    assert (capturer.device_buffer[raw_rows:] == -1).all()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
