@@ -22,7 +22,10 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.ops.activation import AscendSwigluOAIAndMul, AscendSwigluStepAndMul
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+from vllm_ascend.ops.fused_moe.training_alignment import weight_fc2_input
 
+
+BF16_EARLY_PROBABILITY = {'calls': 0, 'expert_rows': 0}
 
 def apply_moe_mlp(
     mlp_compute_input: MoEMlpComputeInput,
@@ -45,7 +48,22 @@ def apply_moe_mlp(
                 quant_method=quant_method,
             )
 
-    if quant_method.supports_fused_activation(mlp_compute_input.activation):
+    if mlp_compute_input.fc2_input_probs is not None:
+        if mlp_compute_input.lora_context is not None:
+            raise ValueError("MXFP8 training alignment does not support MoE LoRA.")
+        if getattr(mlp_compute_input.activation, "value", mlp_compute_input.activation) != "silu":
+            raise ValueError("MXFP8 training alignment requires SwiGLU.")
+        # Match TE FC1 -> BF16 -> MindSpeed SwiGLU -> FP32 probability multiply
+        # -> BF16 -> MXFP8 FC2 input quantization. The fused FP32 activation
+        # path intentionally remains disabled here.
+        hidden_states = quant_method.apply_gmm1(mlp_compute_input)
+        hidden_states = torch_npu.npu_swiglu(hidden_states, dim=-1)
+        hidden_states = weight_fc2_input(hidden_states, mlp_compute_input.fc2_input_probs)
+        if not mlp_compute_input.quant.is_quant:
+            BF16_EARLY_PROBABILITY['calls'] += 1
+            BF16_EARLY_PROBABILITY['expert_rows'] += hidden_states.shape[0]
+        hidden_states, act_out_scale = quant_method.apply_act_quant(mlp_compute_input, hidden_states)
+    elif quant_method.supports_fused_activation(mlp_compute_input.activation):
         hidden_states, act_out_scale = quant_method.apply_gmm1_act_quant(mlp_compute_input)
     else:
         hidden_states = quant_method.apply_gmm1(mlp_compute_input)

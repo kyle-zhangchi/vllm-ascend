@@ -49,6 +49,7 @@ from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
     TMoECombineMetadata,
 )
 from vllm_ascend.ops.fused_moe.moe_utils import async_all_to_all, gather_from_sequence_parallel_region
+from vllm_ascend.ops.fused_moe.training_alignment import permute_router_probs
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import should_skip_allreduce_across_dp_group
 
@@ -372,8 +373,19 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         )
         global_redundant_expert_num = token_dispatch_input.routing.global_redundant_expert_num
         restore_shape = hidden_states.shape
+        align_training = token_dispatch_input.training_alignment and quant_type in (QuantType.NONE, QuantType.W8A8MXFP)
+        if align_training:
+            if global_redundant_expert_num or has_lora(self.lora_context):
+                raise ValueError("MoE training alignment requires fixed nonredundant expert placement and no LoRA.")
+            if token_dispatch_input.routing.apply_router_weight_on_input:
+                raise ValueError("Training alignment applies router weights at FC2, not before FC1.")
         # Fuse the first dynamic quant of moe_mlp into initrouting when
         # dispatch_with_quant is on but got a None dynamic_scale.
+        align_mx = align_training and quant_type == QuantType.W8A8MXFP and with_quant and dynamic_scale is None
+        if align_mx:
+            hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
+                hidden_states, axis=-1, dst_type=act_quant_type
+            )
         if with_quant and dynamic_scale is None:
             if quant_type == QuantType.W4A4MXFP:
                 quant_mode = 9
@@ -389,10 +401,18 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             _, topk = topk_weights.shape
             assert topk == 1, "Only support topk=1 when `apply_router_weight_on_input` is True"
             hidden_states = hidden_states * topk_weights.to(hidden_states.dtype)
+        use_fused_route = (
+            align_training
+            and expert_map is not None and self.ep_size == 2
+            and topk_ids.ndim == 2 and topk_ids.shape[-1] == 8
+            and topk_ids.is_contiguous() and topk_weights.is_contiguous()
+            and topk_weights.dtype == torch.float32
+        )
         if expert_map is not None:
             global_num_experts = len(expert_map) + global_redundant_expert_num
-            mask = expert_map[topk_ids] != -1
-            topk_weights = topk_weights * mask
+            if not use_fused_route:
+                mask = expert_map[topk_ids] != -1
+                topk_weights = topk_weights * mask
             first_expert_idx = get_ep_group().rank_in_group * self.num_experts_local
             last_expert_idx = first_expert_idx + self.num_experts_local
         else:
@@ -413,24 +433,64 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         )
         expert_tokens = expert_tokens.to(torch.int64)
         group_list_type = 1  # `count` mode
+        local_expert_mask = None
+        expert_id_slot_order = None
+        if use_fused_route:
+            from vllm_ascend.ops.fused_moe.align_route_triton import build_route
+            fc2_input_probs, topk_weights, local_expert_mask, expert_id_slot_order = build_route(
+                topk_ids, topk_weights, expanded_row_idx, sorted_hidden_states.shape[0],
+                first_expert_idx, last_expert_idx,
+            )
+        elif align_training and expert_map is not None:
+            # The native EP range maps remote expert slots to -1. Give those slots
+            # a discarded zero destination instead of writing into a real expert.
+            local_expert_mask = mask
+            flat = topk_weights.float().reshape(-1)
+            dest = expanded_row_idx.long().reshape(-1)
+            discard = sorted_hidden_states.shape[0]
+            safe_dest = torch.where(local_expert_mask.reshape(-1), dest, discard)
+            staging = flat.new_zeros(discard + 1)
+            fc2_input_probs = staging.scatter_(0, safe_dest, flat)[:-1].unsqueeze(-1)
+            if self.ep_size == 2:
+                expert_id_slot_order = topk_ids.float().argsort(dim=-1)
+        else:
+            fc2_input_probs = permute_router_probs(topk_weights, expanded_row_idx) if align_training else None
 
         return MoETokenDispatchOutput(
             hidden_states=sorted_hidden_states,
             dynamic_scale=dynamic_scale if with_quant else None,
             group_list=expert_tokens,
             group_list_type=group_list_type,
+            fc2_input_probs=fc2_input_probs,
             combine_metadata=MoEAllGatherCombineMetadata(
                 topk_weights=topk_weights,
                 expanded_row_idx=expanded_row_idx,
                 restore_shape=restore_shape,
+                router_probs_applied=align_training,
+                local_expert_mask=local_expert_mask,
+                expert_id_slot_order=expert_id_slot_order,
             ),
         )
 
     def token_combine(self, hidden_states, combine_metadata, bias=None):
+        if combine_metadata.expert_id_slot_order is not None:
+            from vllm_ascend.ops.fused_moe.canonical_expert_sum import reduce_by_expert_id
+            return reduce_by_expert_id(hidden_states, combine_metadata)
+        # Keep the top-k dimension for reduction, but do not multiply probabilities twice.
+        probs = (
+            torch.ones_like(combine_metadata.topk_weights, dtype=hidden_states.dtype)
+            if combine_metadata.router_probs_applied
+            else combine_metadata.topk_weights.to(hidden_states.dtype)
+        )
+        if combine_metadata.local_expert_mask is not None:
+            # FC2 has produced BF16 full experts. Keep local sums in FP32 until
+            # the distributed reduction to avoid rounding a half-owned token.
+            hidden_states = hidden_states.float()
+            probs = combine_metadata.local_expert_mask.float()
         final_hidden_states = DeviceOperator.npu_moe_token_unpermute(
             permuted_tokens=hidden_states,
             sorted_indices=combine_metadata.expanded_row_idx,
-            probs=combine_metadata.topk_weights.to(hidden_states.dtype),
+            probs=probs,
         )
         if len(combine_metadata.restore_shape) == 3:
             final_hidden_states = final_hidden_states.view(combine_metadata.restore_shape)

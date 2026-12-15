@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import torch
 import torch.nn.functional as F
+from vllm.config import get_current_vllm_config
 from vllm.distributed import (
     get_dp_group,
     get_ep_group,
@@ -111,10 +112,36 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             routed_scaling_factor,
         )
         self._gate = gate
+        from vllm.config import get_current_vllm_config
+        model_config = get_current_vllm_config().model_config.hf_text_config
+        self.aligned_fp32_gate = (
+            getattr(model_config, "model_type", None) == "qwen3_moe" and gate is not None
+            and getattr(gate, "bias", None) is None and gate.weight.dtype == torch.bfloat16
+        )
         self.hidden_size = moe_config.hidden_dim
 
         self.quant_type = routed_experts.quant_type
         self.routed_experts.router = router
+        self.mxfp8_training_alignment = getattr(routed_experts, "mxfp8_training_alignment", False) is True
+        if self.mxfp8_training_alignment:
+            config = get_current_vllm_config()
+            text_config = config.model_config.hf_text_config
+            if (
+                getattr(text_config, "model_type", None) != "qwen3_moe"
+                or not getattr(text_config, "norm_topk_prob", False)
+                or config.model_config.dtype != torch.bfloat16
+                or self.quant_type not in (QuantType.NONE, QuantType.W8A8MXFP)
+                or (config.parallel_config.enable_expert_parallel and config.parallel_config.tensor_parallel_size != 2)
+                or config.parallel_config.data_parallel_size != 1
+                or config.lora_config is not None
+                or routed_experts.dynamic_eplb
+                or shared_experts is not None
+                or gate is None
+            ):
+                raise ValueError(
+                    "mxfp8_moe_training_alignment requires BF16 Qwen3 MoE with MXFP8, "
+                    "normalized top-k, TP-only or TP2/EP2, DP=1, and no LoRA/EPLB/shared experts."
+                )
 
         self.moe_config.tp_group = get_tp_group()
         self.moe_config.dp_group = get_dp_group()
@@ -349,6 +376,9 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # Do not branch on output_is_reduced: it can describe the tracing
         # batch rather than the batch replaying this graph. Early reduction
         # and sequence parallelism are static properties of the layer.
+        # The aligned EP2 path has already reduced FP32 expert sums and rounded once.
+        if self.mxfp8_training_alignment and self.moe_config.ep_size == 2:
+            return states[..., :trunc_size] if trunc_size is not None and trunc_size > 0 else states
         if not self.moe_config.is_sequence_parallel and not self._should_reduce_routed_before_combine():
             states = torch.ops.vllm.maybe_all_reduce_tensor_model_parallel(states, self.layer_name)
         if trunc_size is not None and trunc_size > 0:
@@ -401,6 +431,10 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         """Apply the internal router gate to an already prepared input."""
         gate = self.gate
         assert gate is not None
+        if self.aligned_fp32_gate or getattr(self, "mxfp8_training_alignment", False):
+            # Read the live BF16 parameter on every forward: no stale FP32 copy
+            # after a VERL weight reload, including graph replay.
+            return F.linear(router_input.float(), gate.weight.float())
         # Models with pre-cast FP32 weights use the direct linear path; other
         # gates retain their registered forward and its dtype semantics.
         if hasattr(gate, "weight_fp32"):

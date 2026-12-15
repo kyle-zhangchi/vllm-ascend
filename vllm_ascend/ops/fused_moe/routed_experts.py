@@ -25,6 +25,7 @@ from vllm.distributed.utils import is_weak_contiguous
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoERouter, RoutedExperts
+from vllm.model_executor.layers.fused_moe import unquantized_fused_moe_method
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
 from vllm.model_executor.utils import replace_parameter
@@ -45,6 +46,7 @@ from vllm_ascend.ops.fused_moe.moe_comm_method import (
     get_moe_comm_method,
 )
 from vllm_ascend.ops.fused_moe.moe_utils import get_moe_num_logical_experts
+from vllm_ascend.ops.fused_moe.training_alignment import select_training_experts
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, maybe_trans_nz
 
@@ -103,12 +105,13 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
     def process_weights_after_loading(self, layer):
         super(UnquantizedFusedMoEMethod, self).process_weights_after_loading(layer)
 
-        # Keep expert-aware loaders attached for later online weight updates.
+        # Share the replacement hook with vLLM so veRL can fold each refit tensor
+        # back into its captured storage before moving to the next layer.
         w13_data = self._maybe_pad_weight(layer.w13_weight.data).transpose(1, 2).contiguous()
-        replace_parameter(layer, "w13_weight", w13_data)
+        unquantized_fused_moe_method.replace_parameter(layer, "w13_weight", w13_data)
 
         w2_data = self._maybe_pad_weight(layer.w2_weight.data).transpose(1, 2).contiguous()
-        replace_parameter(layer, "w2_weight", w2_data)
+        unquantized_fused_moe_method.replace_parameter(layer, "w2_weight", w2_data)
 
         # TODO: Current dispatch_ffn_combine/mega_moe fusion operator ONLY supports NZ format.
         # Therefore, we must cast weights to NZ when fusion is enabled.
@@ -434,6 +437,9 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.enable_npugraph_ex_static_kernel = ascend_config.ascend_compilation_config.enable_static_kernel
         self._use_v2_model_runner = bool(vllm_config.use_v2_model_runner)
         self.dynamic_eplb = False
+        self.mxfp8_training_alignment = (
+            getattr(getattr(ascend_config, "rl_config", None), "mxfp8_moe_training_alignment", False) is True
+        )
         self.multi_stage = False
         self.load_counter = None
         self.num_iter = None
@@ -644,11 +650,17 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.router is None:
             raise RuntimeError("AscendRoutedExperts requires a router for expert selection.")
-        topk_weights, topk_ids = self.router._select_experts(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-            input_ids=input_ids,
-        )
+        if getattr(self, "mxfp8_training_alignment", False):
+            topk_weights, topk_ids = select_training_experts(router_logits, self.moe_config.experts_per_token)
+            # Publish the same logical choices that this real forward will dispatch.
+            if self.router.capture_fn is not None:
+                self.router.capture_fn(topk_ids)
+        else:
+            topk_weights, topk_ids = self.router._select_experts(
+                hidden_states=hidden_states,
+                router_logits=router_logits,
+                input_ids=input_ids,
+            )
         if self.log2phy is not None:
             topk_ids = self.log2phy[topk_ids]
 
@@ -711,6 +723,8 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         moe_comm_method = get_moe_comm_method(_EXTRA_CTX.moe_comm_type, self.moe_config)
         _EXTRA_CTX.moe_comm_method = moe_comm_method
         assert moe_comm_method is not None
+        if getattr(self, "mxfp8_training_alignment", False) and not isinstance(moe_comm_method, AllGatherCommImpl):
+            raise ValueError("MXFP8 training alignment currently requires the AllGather MoE dispatcher.")
         if lora_context is not None:
             sync_lora_context(self.quant_method, lora_context)
 
@@ -721,6 +735,11 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             replace_allreduce=self.moe_config.is_sequence_parallel,
             quant_type=self.quant_type,
         )
+        if self.mxfp8_training_alignment and self.moe_config.ep_size == 2:
+            assert (
+                self.moe_config.dp_size == self.moe_config.pcp_size == 1
+                and not self.moe_config.is_sequence_parallel
+            )
         hidden_states = prepare_output.hidden_states
         router_logits = prepare_output.router_logits
         mc2_mask = prepare_output.mc2_mask
@@ -781,6 +800,8 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             padded_hidden_states_shape=padded_hidden_states_shape,
         )
 
+        if self.mxfp8_training_alignment and self.moe_config.ep_size == 2:
+            assert routed_out.shape[-1] == hidden_states.shape[-1] and routed_out.dtype == torch.bfloat16
         # Clear per-forward LoRA state from long-lived singletons.
         if lora_context is not None:
             sync_lora_context(self.quant_method, None)

@@ -53,6 +53,10 @@ class PrepareAndFinalize(ABC):
         self.moe_config = moe_config
         self.lora_context = None
         self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg()
+        from vllm_ascend.ascend_config import get_ascend_config
+        if (getattr(getattr(get_ascend_config(), "rl_config", None), "mxfp8_moe_training_alignment", False)
+                and moe_config.ep_size == 2):
+            self.dynamic_mx_quant_scale_alg = 0
 
     def set_lora_context(self, lora_context) -> None:
         self.lora_context = lora_context

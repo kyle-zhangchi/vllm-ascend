@@ -85,6 +85,11 @@ class AscendRMSNorm(RMSNorm):
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         import torch_npu
 
+        if residual is not None and x.dtype == torch.bfloat16 and not self.bias_loaded:
+            residual_sum = x + residual
+            norm_output, _ = torch_npu.npu_rms_norm(residual_sum, self.weight, self.variance_epsilon)
+            return norm_output, residual_sum
+
         if residual is not None:
             import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: F401, PLC0415
 

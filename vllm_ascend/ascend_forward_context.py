@@ -396,6 +396,10 @@ def select_moe_comm_method(
     lora_config = getattr(vllm_config, "lora_config", None)
     if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
         moe_comm_type = MoECommType.ALLGATHER
+    elif (getattr(getattr(get_ascend_config(), "rl_config", None), "mxfp8_moe_training_alignment", False)
+          and vllm_config.parallel_config.tensor_parallel_size == 2
+          and vllm_config.parallel_config.data_parallel_size == 1 and lora_config is None):
+        moe_comm_type = MoECommType.ALLGATHER
     elif lora_config is not None and vllm_config.parallel_config.enable_expert_parallel:
         # LoRA + EP requires AlltoAll because the MC2/FusedMC2 paths
         # Ascend MoE LoRA cannot patch FusedMC2 path for dispatch_ffn_combine/mega_moe

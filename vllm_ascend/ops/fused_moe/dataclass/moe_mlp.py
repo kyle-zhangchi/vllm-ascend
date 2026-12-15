@@ -59,6 +59,8 @@ class MoEMlpComputeInput:
     topk_ids: torch.Tensor | None = None
     # Optional per-layer MoE LoRA state, propagated from MoEFusedExpertsInput.
     lora_context: Any = None
+    # FP32 probabilities in dispatched token-expert order, applied before FC2 quantization.
+    fc2_input_probs: torch.Tensor | None = None
 
 
 def build_mlp_compute_input(
@@ -113,4 +115,5 @@ def build_mlp_compute_input(
         expanded_row_idx=expanded_row_idx,
         topk_ids=fused_experts_input.topk_ids,
         lora_context=fused_experts_input.lora_context,
+        fc2_input_probs=token_dispatch_output.fc2_input_probs,
     )
