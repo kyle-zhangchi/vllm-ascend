@@ -371,6 +371,8 @@ class RlConfig:
     sleep_mode_extra_cleanup: bool = False
     enable_training_consistency: bool = False
     enable_batch_invariant: bool = False
+    # Match BF16 and MXFP8 Qwen3 MoE train-rollout arithmetic.
+    mxfp8_moe_training_alignment: bool = False
 
     def apply(self, ascend_config: AscendConfig) -> None:
         if not self.enabled:

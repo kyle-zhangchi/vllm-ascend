@@ -146,6 +146,10 @@ def enable_batch_invariant_mode():
         torch_npu.npu_fused_infer_attention_score = (
             torch.ops.batch_invariant_ops.npu_fused_infer_attention_score_batch_invariant
         )
+        # The captured BI out kernel must use the workspace sized by BI.
+        torch_npu._npu_fused_infer_attention_score_get_max_workspace = (
+            torch.ops.batch_invariant_ops._npu_fused_infer_attention_score_batch_invariant_get_max_workspace
+        )
         # patch npu_add_rms_norm to ensure batch invariant.
         torch_npu.npu_add_rms_norm = add_rms_norm
         # torch.sum can't be replaced by dispatch logic, so we patch it directly.

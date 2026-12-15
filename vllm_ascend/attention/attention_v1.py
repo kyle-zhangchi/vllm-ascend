@@ -42,6 +42,7 @@ from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: igno
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import AttentionSpec, CrossAttentionSpec
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.context_parallel.common_cp import (
@@ -1254,6 +1255,9 @@ class AscendAttentionBackendImpl(AttentionImpl):
         attn_metadata: AscendMetadata,
         output: torch.Tensor,
     ):
+        if get_ascend_config().rl_config.mxfp8_moe_training_alignment and not _EXTRA_CTX.capturing:
+            from vllm_ascend.attention.single_query_prefill import run_eager_prefill
+            return run_eager_prefill(self, query, attn_metadata, output)
         with attention_transfer_window():
             num_tokens = query.shape[0]
 

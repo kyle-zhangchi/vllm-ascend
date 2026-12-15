@@ -1057,6 +1057,15 @@ def allocate_shared_attention_kv_cache(
     }
 
 
+def use_contiguous_bi_fia_kv(vllm_config: VllmConfig) -> bool:
+    """The current Qwen3-MoE BI FIA op requires separate contiguous K and V."""
+    return (
+        vllm_config.model_config.hf_text_config.model_type == "qwen3_moe"
+        and vllm_config.kv_transfer_config is None
+        and get_ascend_config().rl_config.mxfp8_moe_training_alignment
+    )
+
+
 def _allocate_kv_cache(
     kv_cache_config: KVCacheConfig,
     shared_layers: dict[str, str],
@@ -1395,6 +1404,11 @@ def _allocate_kv_cache(
                     (backend is None or not backend.is_sparse())
                     and not use_dcp
                     and not requires_contiguous_pa_kv_cache(layer, vllm_config, layer_spec)
+                    and not (
+                        use_contiguous_bi_fia_kv(vllm_config)
+                        and layer_spec.dtype == torch.bfloat16
+                        and layer_spec.page_size_bytes == layer_spec.real_page_size_bytes
+                    )
                 ):
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
@@ -1491,7 +1505,7 @@ def allocate_kv_cache_main(
                 group_map[key].layer_names.append(layer_name)
         attn_groups.extend(group_map[key] for key in group_order)
 
-    return _reshape_kv_cache_v2(
+    kv_caches = _reshape_kv_cache_v2(
         attn_groups=attn_groups,
         kv_cache_raw_tensors=raw_tensors,
         cache_dtype=vllm_config.cache_config.cache_dtype,
@@ -1499,6 +1513,12 @@ def allocate_kv_cache_main(
         shared_kv_cache_layers=shared_layers,
         kv_cache_config=kv_cache_config,
     )
+    if use_contiguous_bi_fia_kv(vllm_config):
+        for name, cache in kv_caches.items():
+            assert isinstance(cache, (list, tuple)) and len(cache) == 2, (name, type(cache))
+            k, v = cache
+            assert k.is_contiguous() and v.is_contiguous(), (name, k.stride(), v.stride())
+    return kv_caches
 
 
 def _reshape_mamba_kv_cache(
