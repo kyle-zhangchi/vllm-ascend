@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import os
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import wraps
@@ -199,6 +200,19 @@ class AscendSharedExperts:
         return shared_gate_up
 
     def apply_activation(self, shared_gate_up: torch.Tensor):
+        if self.situ_activation is not None and os.environ.get("KIMI_SITU_FUSED", "0") == "1":
+            from vllm_ascend.ops.fused_moe.moe_mlp import _get_fused_situ
+
+            fused = _get_fused_situ()
+            linear_beta = self.situ_activation.linear_beta
+            if fused is not None and linear_beta is not None:
+                return fused(
+                    shared_gate_up,
+                    dim=-1,
+                    beta=self.situ_activation.beta,
+                    linear_beta=linear_beta,
+                    activate_left=True,
+                )
         return self.layer.act_fn(shared_gate_up)  # type: ignore
 
     def part2(

@@ -15,6 +15,8 @@
 # This file is a part of the vllm-ascend project.
 
 
+import os
+
 import torch
 import torch_npu
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -97,6 +99,23 @@ def _unified_apply_activation(
     return hidden_states
 
 
+_FUSED_SITU_CHECKED = False
+_FUSED_SITU_OP = None
+
+
+def _get_fused_situ():
+    global _FUSED_SITU_CHECKED, _FUSED_SITU_OP
+    if not _FUSED_SITU_CHECKED:
+        try:
+            import cann_ops_nn.ops  # noqa: F401
+
+            _FUSED_SITU_OP = getattr(torch.ops.cann_ops_nn, "situ_glu", None)
+        except Exception:
+            _FUSED_SITU_OP = None
+        _FUSED_SITU_CHECKED = True
+    return _FUSED_SITU_OP
+
+
 def _apply_situ(
     hidden_states: torch.Tensor,
     *,
@@ -104,6 +123,10 @@ def _apply_situ(
     linear_beta: float | None,
 ) -> torch.Tensor:
     """Match SituAndMul.forward_native without constructing a CustomOp in forward."""
+    if os.environ.get("KIMI_SITU_FUSED", "0") == "1" and linear_beta is not None:
+        fused = _get_fused_situ()
+        if fused is not None:
+            return fused(hidden_states, dim=-1, beta=beta, linear_beta=linear_beta, activate_left=True)
     gate, up = hidden_states.chunk(2, dim=-1)
     gate = gate.float()
     up = up.float()
