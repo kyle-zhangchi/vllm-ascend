@@ -9,6 +9,8 @@ replaced here with the Ascend metadata builder and AscendC operators.
 
 from functools import wraps
 
+import os
+
 import torch
 import torch.nn.functional as F
 import torch_npu
@@ -85,19 +87,59 @@ class _KimiTrainingInputProjection(_KimiGDNMergedColumnParallelLinear):
 class _KimiTrainingOutputProjection(RowParallelLinear):
     """Reduce KDA output shards in FP32 before the BF16 output cast."""
 
+    _fp32_weight_cache: torch.Tensor | None = None
+    _fp32_weight_key: tuple | None = None
+
+    def _refresh_fp32_weight_cache(self) -> None:
+        cache = self._fp32_weight_cache
+        if cache is not None and cache.shape == self.weight.shape and cache.device == self.weight.device:
+            try:
+                with torch.inference_mode(False):
+                    cache.copy_(self.weight.float())
+            except Exception:
+                self._fp32_weight_cache = None
+                self._fp32_weight_key = None
+        else:
+            self._fp32_weight_cache = None
+            self._fp32_weight_key = None
+
+    def weight_loader(self, *args, **kwargs):
+        result = super().weight_loader(*args, **kwargs)
+        self._refresh_fp32_weight_cache()
+        return result
+
+    def weight_loader_v2(self, *args, **kwargs):
+        result = super().weight_loader_v2(*args, **kwargs)
+        self._refresh_fp32_weight_cache()
+        return result
+
+    def _fp32_weight(self) -> torch.Tensor:
+        if os.environ.get("KIMI_OPROJ_FP32_CACHE", "0") != "1":
+            return self.weight.float()
+        w = self.weight
+        key = (w.data_ptr(), w.dtype, tuple(w.shape), w.device)
+        cache = self._fp32_weight_cache
+        if cache is not None and self._fp32_weight_key == key:
+            return cache
+        capturing = False
+        try:
+            capturing = torch.npu.is_current_stream_capturing()
+        except Exception:
+            capturing = False
+        if capturing:
+            # Never keep a tensor allocated from a graph capture memory pool.
+            return w.float()
+        with torch.inference_mode(False):
+            cache = w.detach().float().clone()
+        self._fp32_weight_cache = cache
+        self._fp32_weight_key = key
+        return cache
+
     def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, None]:
-        output = F.linear(hidden_states.float(), self.weight.float())
+        output = F.linear(hidden_states.float(), self._fp32_weight())
         if self.reduce_results and self.tp_size > 1:
             output = tensor_model_parallel_all_reduce(output)
         return output.to(hidden_states.dtype), None
-
-
-def _kda_bfg_stream() -> torch.npu.Stream:
-    global _KDA_BFG_STREAM
-    if _KDA_BFG_STREAM is None:
-        _KDA_BFG_STREAM = torch_npu.npu.Stream()
-    return _KDA_BFG_STREAM
-
 
 class _KDAFusedBFGLinear(MergedColumnParallelLinear):
     """Pack beta, an offline-composed F projection, and the output gate."""
@@ -535,6 +577,23 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         history = conv_state.shape[1]
         if cache_indices.numel() != num_sequences or history != weights.shape[0] - 1:
             raise ValueError("Training-identical Kimi convolution cache metadata mismatch")
+        single_token_decode = run_mode != 0 and mixed_qkv.shape[0] == num_sequences
+        if (
+            self.training_backend == "fsdpturbo"
+            and single_token_decode
+            and history > 0
+            and os.environ.get("KIMI_KDA_CONV_FAST", "0") == "1"
+        ):
+            valid = cache_indices > 0
+            safe_indices = torch.where(valid, cache_indices, cache_indices[:1].clamp_min(0))
+            return self._run_training_causal_conv1d_decode_fast(
+                mixed_qkv,
+                weights,
+                conv_state,
+                safe_indices,
+                valid,
+                initial_state_mode,
+            )
         valid = (cache_indices != PAD_SLOT_ID) & (cache_indices != 0)
         safe_indices = torch.where(valid, cache_indices, cache_indices[:1].clamp_min(0))
         active_state = conv_state[safe_indices].transpose(1, 2).contiguous()
@@ -547,7 +606,6 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         else:
             use_initial_state = True
         actor_state = F.pad(active_state, (1, 0))
-        single_token_decode = run_mode != 0 and mixed_qkv.shape[0] == num_sequences
         cu_seqlens = None if single_token_decode else query_start_loc.to(mixed_qkv.device, dtype=torch.int32)
         batch_decode_state = single_token_decode and self.training_backend == "fsdpturbo" and history > 0
         outputs, states = [], []
@@ -576,6 +634,49 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         updated = torch.where(valid[:, None, None], updated, updated[:1].expand_as(updated))
         conv_state.index_copy_(0, safe_indices, updated)
         return torch.cat(outputs, dim=-1).squeeze(1 if single_token_decode else 0)
+
+    def _run_training_causal_conv1d_decode_fast(
+        self,
+        mixed_qkv: torch.Tensor,
+        weights: torch.Tensor,
+        conv_state: torch.Tensor,
+        safe_indices: torch.Tensor,
+        valid: torch.Tensor,
+        initial_state_mode: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Single-token decode fast path: one conv call over all 3*C channels.
+
+        Cached history is already in the kernel's [N, history, D] layout, so the
+        per-part slice/transpose/pad wrapper is skipped; the state shift is done
+        directly on [N, history, D].
+        """
+        from fla_npu.ops.ascendc import causal_conv1d as ascendc_causal_conv1d
+
+        num_sequences = mixed_qkv.shape[0]
+        gathered = conv_state[safe_indices]
+        if initial_state_mode is not None:
+            mode = initial_state_mode.reshape(-1).bool()
+            gathered = torch.where((mode & valid)[:, None, None], gathered, torch.zeros_like(gathered))
+        preact = ascendc_causal_conv1d(
+            x=mixed_qkv.unsqueeze(1),
+            weight=weights,
+            bias=None,
+            conv_states=gathered,
+            query_start_loc=None,
+            cache_indices=None,
+            initial_state_mode=[1] * num_sequences,
+            num_accepted_tokens=None,
+            activation_mode=0,
+            pad_slot_id=-1,
+            run_mode=0,
+            head_num=1,
+        )
+        output = F.silu(preact).transpose(1, 2).reshape(num_sequences, 1, -1).squeeze(1)
+        # The kernel advances conv_states (gathered) in place to the shifted history.
+        updated = gathered.to(conv_state.dtype)
+        updated = torch.where(valid[:, None, None], updated, updated[:1].expand_as(updated))
+        conv_state.index_copy_(0, safe_indices, updated)
+        return output
 
     @torch.no_grad()
     def _pack_conv_weights(self) -> None:
